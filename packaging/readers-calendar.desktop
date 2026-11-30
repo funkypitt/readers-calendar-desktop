@@ -2,8 +2,9 @@
 Type=Application
 Name=Reader's Calendar
 Comment=Black-and-white, text-only CalDAV calendar (Infomaniak, Nextcloud, Radicale…)
-Exec=readers-calendar
+Exec=readers-calendar %f
 Icon=readers-calendar
 Terminal=false
 Categories=Office;Calendar;Qt;
-Keywords=calendar;agenda;caldav;
+MimeType=text/calendar;
+Keywords=calendar;agenda;caldav;ics;

@@ -111,7 +111,70 @@ def parse_dt(value, params):
             return naive.replace(tzinfo=ZoneInfo(tzid)).astimezone(LOCAL), False
         except Exception:
             pass
+        if tzid in _DESCRIBED:      # a zone the calendar describes itself (Outlook's own names)
+            return naive.replace(tzinfo=timezone(_offset_at(_DESCRIBED[tzid], naive))).astimezone(LOCAL), False
     return naive.replace(tzinfo=LOCAL), False
+
+
+# Zones a calendar describes itself in a VTIMEZONE, by name. Outlook names its zones its own way
+# ("W. Europe Standard Time"), which no zone database knows: the description is all there is.
+_DESCRIBED = {}
+_WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+
+
+def learn_zones(lines):
+    """Remembers the zones the VTIMEZONE blocks of an unfolded iCalendar describe: for each part
+    (standard, daylight) the offset it brings and when it sets in — once, or every year on the
+    nth weekday of a month."""
+    for block in blocks_of(lines, "VTIMEZONE"):
+        tzid = props_of(block).get("TZID", ("", {}))[0].strip()
+        parts = []
+        for kind in ("STANDARD", "DAYLIGHT"):
+            for part in blocks_of(block, kind):
+                p = props_of(part)
+                m = re.match(r"([+-]?)(\d{2})(\d{2})(\d{2})?", p.get("TZOFFSETTO", ("", {}))[0].strip())
+                if not m:
+                    continue
+                seconds = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + int(m.group(4) or 0)
+                offset = timedelta(seconds=-seconds if m.group(1) == "-" else seconds)
+                d = re.match(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})", p.get("DTSTART", ("", {}))[0].strip())
+                start = datetime(*(int(x) for x in d.groups())) if d else datetime(1970, 1, 1)
+                rule = dict(x.split("=", 1) for x in p.get("RRULE", ("", {}))[0].upper().split(";") if "=" in x)
+                by = re.match(r"([+-]?\d+)?([A-Z]{2})$", rule.get("BYDAY", ""))
+                parts.append({"offset": offset, "start": start, "yearly": bool(rule),
+                              "month": int(rule["BYMONTH"]) if rule.get("BYMONTH", "").isdigit() else start.month,
+                              "nth": int(by.group(1) or 1) if by else None, "weekday": _WEEKDAYS.get(by.group(2)) if by else None})
+        if tzid and parts:
+            _DESCRIBED[tzid] = parts
+
+
+def _onset(part, year):
+    """When a part of a described zone sets in, in the given year (local time), or None."""
+    start = part["start"]
+    if not part["yearly"]:
+        return start if start.year <= year else None
+    if part["weekday"] is None:
+        try: return start.replace(year=year)
+        except ValueError: return None
+    month, nth, wd = part["month"], part["nth"], part["weekday"]
+    if nth > 0:
+        first = date(year, month, 1)
+        day = first + timedelta(days=(wd - first.weekday()) % 7 + 7 * (nth - 1))
+    else:
+        last = date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)
+        day = last - timedelta(days=(last.weekday() - wd) % 7 + 7 * (-nth - 1))
+    return datetime.combine(day, start.time())
+
+
+def _offset_at(parts, naive):
+    """The offset a described zone has at a local time: that of the part which set in last before it."""
+    best = None
+    for part in parts:
+        for year in (naive.year - 1, naive.year):
+            on = _onset(part, year)
+            if on is not None and on <= naive and (best is None or on > best[0]):
+                best = (on, part["offset"])
+    return best[1] if best else parts[0]["offset"]
 
 
 def props_of(lines):
@@ -146,6 +209,7 @@ class Event:
             all_lines = unfold(ics)
             blocks = blocks_of(all_lines, "VEVENT")
             self.tz_blocks = blocks_of(all_lines, "VTIMEZONE")
+            if self.tz_blocks: learn_zones(all_lines)
             if not blocks:
                 start = next((i for i, l in enumerate(all_lines) if l.upper().startswith("BEGIN:VEVENT")), 0)
                 blocks = [all_lines[start:]]
@@ -235,6 +299,7 @@ def parse_feed(text, source=""):
     """All VEVENTs of an iCalendar feed (Google's secret address, any .ics). Modified instances
     (RECURRENCE-ID) become standalone events and are excluded from their master. Read-only."""
     lines = unfold(text)
+    learn_zones(lines)
     blocks, cur = [], None
     for l in lines:
         u = l.upper()
@@ -263,6 +328,45 @@ def parse_feed(text, source=""):
         if ev.rrule and ev.uid in overrides:
             ev.exdates |= overrides[ev.uid]
     return events
+
+
+def read_file(path):
+    """The text of a calendar file (.ics). A calendar file is small: one that is not is cut short."""
+    with open(path, "rb") as f:
+        return f.read(4_000_000).decode("utf-8", "replace").lstrip("\ufeff")
+
+
+def file_events(text, name=""):
+    """The events of a calendar file someone opened, soonest first, each marked with the file it
+    comes from (`from_file`). An occurrence changed on its own comes as an event of its own, its
+    date skipped by the series; a cancelled event, or one with no start, is left out."""
+    out = []
+    for ev in parse_feed(text, name):
+        if ev.cancelled or "DTSTART" not in props_of(top_level(ev.lines)):
+            continue
+        if not ev.all_day and ev.end <= ev.start:
+            ev.end = ev.start + timedelta(hours=1)
+        if ev.all_day and ev.end <= ev.start:
+            ev.end = ev.start + timedelta(days=1)
+        ev.from_file = name or "ics"; ev.cal_url = ""
+        out.append(ev)
+    out.sort(key=lambda e: (e.start if isinstance(e.start, datetime) else datetime(e.start.year, e.start.month, e.start.day, tzinfo=LOCAL), not e.all_day))
+    return out
+
+
+def exdate_lines(ev):
+    """The dates a series read from a file skips, as lines for the event written from it: in the
+    form its DTSTART is written in here (see vevent_lines), at the hour the series starts."""
+    if not ev.rrule or not ev.exdates:
+        return []
+    days = sorted(ev.exdates)
+    if ev.all_day:
+        return ["EXDATE;VALUE=DATE:" + d.strftime("%Y%m%d") for d in days]
+    tz = getattr(LOCAL, "key", None)
+    at = [datetime.combine(d, ev.start.timetz().replace(tzinfo=None), LOCAL) for d in days]
+    if tz:
+        return [f"EXDATE;TZID={tz}:" + a.strftime("%Y%m%dT%H%M%S") for a in at]
+    return ["EXDATE:" + a.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ") for a in at]
 
 
 def fetch_feed(url, timeout=30):

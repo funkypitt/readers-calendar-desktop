@@ -14,7 +14,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from urllib.parse import urljoin
 
-from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5 import QtCore, QtGui, QtNetwork, QtWidgets
 
 # macOS and Windows: trust the certificates the system trusts (a Nextcloud or Radicale under a
 # private authority added to the Keychain), not only the list requests carries. Before requests is
@@ -35,7 +35,7 @@ import google_calendar as gc  # noqa: E402
 
 
 APP = "readers-calendar"
-VERSION = "1.19.0"
+VERSION = "1.20.0"
 
 
 def _config_dir():
@@ -298,6 +298,15 @@ _COLOUR_TR = {
  "pt": {"events": "eventos", "plain, with a colour dot": "sóbrios, com um ponto de cor", "in their calendar's colour": "na cor do seu calendário"},
  "ru": {"events": "события", "plain, with a colour dot": "без заливки, с цветной точкой", "in their calendar's colour": "цветом своего календаря"},
 }
+_FILE_TR = {
+ "fr": {"calendar file": "fichier d'agenda", "add to my calendar": "ajouter à mon agenda", "add them all to a calendar": "tout ajouter à un agenda", "no event could be read in this file": "aucun événement lisible dans ce fichier", "already in %1": "déjà dans %1"},
+ "de": {"calendar file": "Kalenderdatei", "add to my calendar": "zu meinem Kalender hinzufügen", "add them all to a calendar": "alle zu einem Kalender hinzufügen", "no event could be read in this file": "in dieser Datei ist kein Termin lesbar", "already in %1": "bereits in %1"},
+ "es": {"calendar file": "archivo de calendario", "add to my calendar": "añadir a mi calendario", "add them all to a calendar": "añadirlos todos a un calendario", "no event could be read in this file": "no se pudo leer ningún evento en este archivo", "already in %1": "ya está en %1"},
+ "pt": {"calendar file": "ficheiro de calendário", "add to my calendar": "adicionar ao meu calendário", "add them all to a calendar": "adicionar todos a um calendário", "no event could be read in this file": "nenhum evento legível neste ficheiro", "already in %1": "já está em %1"},
+ "ru": {"calendar file": "файл календаря", "add to my calendar": "добавить в мой календарь", "add them all to a calendar": "добавить все в календарь", "no event could be read in this file": "в этом файле не удалось прочитать ни одного события", "already in %1": "уже в «%1»"},
+}
+for _l, _d in _FILE_TR.items():
+    _TR.setdefault(_l, {}).update(_d)
 for _l, _d in _COLOUR_TR.items():
     _TR.setdefault(_l, {}).update(_d)
 for _l, _d in _CRED_TR.items():
@@ -1632,8 +1641,11 @@ def reminder_label(m):
 
 
 class Main(QtWidgets.QMainWindow):
-    def __init__(self):
+    def __init__(self, open_file=None):
+        """open_file: a calendar file (.ics) the app was started with — its events show at once."""
         super().__init__()
+        self._file = None; self._listing = False
+        self.setAcceptDrops(True)
         self.cfg = load_config()
         self.client = None
         self.calendars = []          # [(name, url, writable)]
@@ -1744,6 +1756,115 @@ class Main(QtWidgets.QMainWindow):
             self.connect_client()
         else:
             QtCore.QTimer.singleShot(0, self.setup)
+        if open_file:
+            QtCore.QTimer.singleShot(0, lambda: self.open_file(open_file))
+
+    # ---- a calendar file (.ics) opened from the files, a mail or the command line ------------
+
+    def dragEnterEvent(self, e):
+        if any(u.isLocalFile() and u.toLocalFile().lower().endswith(ICS_NAMES) for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        for u in e.mimeData().urls():
+            if u.isLocalFile() and u.toLocalFile().lower().endswith(ICS_NAMES):
+                e.acceptProposedAction(); self.open_file(u.toLocalFile()); return
+
+    def open_file(self, path):
+        """The events of a calendar file: one shows as an event's page, several as a list; from
+        there each is added to a calendar through the usual form, or all of them at once."""
+        try:
+            events = ce.file_events(ce.read_file(path), os.path.basename(path))
+        except Exception:
+            events = []
+        self._file = {"name": os.path.basename(path), "events": events}
+        if self.isMinimized(): self.showNormal()
+        self.raise_(); self.activateWindow()
+        if events:
+            # their days are read from the calendars, to say which events are already there —
+            # a year of them at most: a file can hold a whole calendar
+            first = as_datetime(events[0].start).date()
+            self.ensure_window(first, min(as_datetime(events[-1].start).date(), first + timedelta(days=366)))
+        self.show_file()
+
+    def file_occ(self, ev):
+        """An event of the file as the pages show one: its first occurrence."""
+        s, e = as_datetime(ev.start), as_datetime(ev.end)
+        return Occ(ev, ev.from_file, s, e)
+
+    def held_in(self, ev, held=None):
+        """The calendar that already holds an event of the file — same title, same start —, if
+        any: an invitation is often an event a sync has brought already. held: held_by(), when
+        many events are asked about at once."""
+        return (self.held_by() if held is None else held).get((as_datetime(ev.start), ev.all_day, ev.summary.strip()))
+
+    def held_by(self):
+        """(start, all day, title) → calendar name, for every event the calendars show."""
+        out = {}
+        for o in self.occs:
+            out.setdefault((o.start, o.event.all_day, o.event.summary.strip()), o.cal_name)
+        return out
+
+    def show_file(self):
+        events = self._file["events"] if self._file else []
+        self._back = None
+        if len(events) == 1:
+            self.show_event(self.file_occ(events[0]))
+            return
+        self._event = None; self._listing = True
+        scroll, lay = self.page_event
+        self._clear(lay)
+        host, col = column(720)
+        held = self.held_by()
+        left = [e for e in events if self.held_in(e, held) is None]
+        right = [link(_("add them all to a calendar"), self.add_all_from_file, "primary")] if left and self.writable_calendars() else []
+        col.addWidget(page_header([link(_("← back"), self.return_to_view)], right))
+        title = QtWidgets.QLabel(self._file["name"] if self._file else ""); title.setObjectName("big"); title.setWordWrap(True); title.setContentsMargins(0, 10, 0, 6); col.addWidget(title)
+        if not events:
+            col.addWidget(row(_("no event could be read in this file"), obj="dim"))
+        today = date.today()
+        for ev in events[:FILE_ROWS]:
+            o = self.file_occ(ev)
+            there = self.held_in(ev, held)
+            sec = " · ".join(x for x in (_("already in %1", there) if there else "", day_label(o.date, today), o.when(), _("repeats") if ev.rrule else "", ev.location) if x)
+            col.addWidget(row(ev.summary, sec, role="tile", click=lambda oo=o: self._open_from_file(oo)))
+        if len(events) > FILE_ROWS:     # a whole calendar in one file: the first ones are listed, all of them are added
+            col.addWidget(row("… + %d" % (len(events) - FILE_ROWS), obj="dim"))
+        lay.insertWidget(0, host)
+        self.pages.setCurrentIndex(2)
+
+    def _open_from_file(self, o):
+        self._back = self.show_file; self.show_event(o)
+
+    def add_from_file(self, ev):
+        """The usual form, filled with an event of the file: it is saved to the calendar chosen there."""
+        self.edit_event(None, draft=ev)
+
+    def _file_kw(self, ev):
+        """An event of the file as the form would write it unchanged: the usual reminder when the file names none."""
+        last = ev.end - timedelta(days=1) if ev.all_day else ev.end
+        return dict(summary=ev.summary, start=ev.start, end=last, all_day=ev.all_day, location=ev.location, description=ev.description, rrule=ev.rrule,
+                    reminder=ev.reminder if ev.reminder is not None else self.cfg.get("default_reminder", 10), keep_lines=ce.exdate_lines(ev))
+
+    def add_all_from_file(self):
+        """Every event of the file that no calendar holds yet, written to one calendar."""
+        writable = self.writable_calendars()
+        if not writable:
+            self.status.setText(_("no writable calendar")); return
+        default = self.cfg.get("default_calendar")
+        cal = self.pick_calendar(default if default in [u for _n, u in writable] else writable[0][1])
+        if cal is None:
+            return
+        held = self.held_by()
+        todo = [self._file_kw(e) for e in self._file["events"] if self.held_in(e, held) is None]
+        if not todo:
+            return
+        day = as_datetime(todo[0]["start"]).date()
+        target = self.google_client() if cal.startswith(gc.PREFIX) else self.client
+        def write():
+            for kw in todo: target.create(cal, **kw)
+        self.status.setText(_("saving…"))
+        self.run(write, lambda _r: (self.return_to_view(day), self.sync()), self.write_failed)
 
     def _page_scroll(self):
         scroll = QtWidgets.QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
@@ -2036,6 +2157,7 @@ class Main(QtWidgets.QMainWindow):
         idx = self.pages.currentIndex()
         if idx == 0: self.render_agenda()
         elif idx == 1: self.render_week()
+        elif idx == 2 and self._listing: self.show_file()
         elif idx == 2 and getattr(self, "_event", None): self.show_event(self._event, refresh=True)
         elif idx == 4: self.render_settings()
         elif idx == 5: self.render_search()
@@ -2377,15 +2499,19 @@ class Main(QtWidgets.QMainWindow):
         self.run(lambda: self.client.put(ev.href, ce.build_ics(ev.uid, **kw), etag=ev.etag), lambda _: self.sync(), lambda err: (self.status.setText(str(err)), self.render_current()))
 
     def show_event(self, o, refresh=False):
-        self._event = o
+        self._event = o; self._listing = False
         scroll, lay = self.page_event
         self._clear(lay)
         ev = o.event
+        from_file = getattr(ev, "from_file", None)
         right = [link(_("edit"), lambda: self.edit_event(o)), link(_("delete"), lambda: self.delete_event(o))] if ev.writable else []
         # "next", top right: the event that follows this one in the calendars shown. The month
         # after it is read too, so that the last event of the range still has one.
         self.ensure_window(o.date, o.date + timedelta(days=31))
-        if self.next_occ(o) is not None:
+        if from_file:
+            # an event read from a calendar file: the one thing to do with it is to add it
+            right = [link(_("add to my calendar"), lambda: self.add_from_file(ev), None if self.held_in(ev) else "primary")] if self.writable_calendars() else []
+        elif self.next_occ(o) is not None:
             right.append(link(_("next"), self.next_event, tip="→"))
         host, col = column(720)
         col.addWidget(page_header([link(_("← back"), self._back or self.return_to_view)], right))
@@ -2398,8 +2524,12 @@ class Main(QtWidgets.QMainWindow):
         d = QtWidgets.QLabel(when); d.setProperty("role", "tile"); col.addWidget(d)
         t = QtWidgets.QLabel(o.when()); t.setObjectName("dim"); t.setProperty("role", "tile"); col.addWidget(t)
         col.addWidget(rule_line(18, 8))
-        cal = o.cal_name + ("" if ev.writable else _(" · read-only"))
-        col.addWidget(dotted_row(ce.color_of(getattr(ev, "cal_url", "")), row(cal, _("calendar") + " · " + self.account_of(getattr(ev, "cal_url", "")))))
+        if from_file:
+            there = self.held_in(ev)
+            col.addWidget(row(from_file, _("calendar file") + (" · " + _("already in %1", there) if there else "")))
+        else:
+            cal = o.cal_name + ("" if ev.writable else _(" · read-only"))
+            col.addWidget(dotted_row(ce.color_of(getattr(ev, "cal_url", "")), row(cal, _("calendar") + " · " + self.account_of(getattr(ev, "cal_url", "")))))
         rule = ev.rrule or getattr(ev, "series_rule", "")
         if rule:
             col.addWidget(row(dict(REPEATS).get(rule, _("repeats")), _("repeat")))
@@ -2516,9 +2646,10 @@ class Main(QtWidgets.QMainWindow):
 
     # ---- edit --------------------------------------------------------------------------
 
-    def edit_event(self, o, source=None, scope=None):
+    def edit_event(self, o, source=None, scope=None, draft=None):
         """source: the Event the form edits (a Google series' master); scope: "this" for one
-        occurrence of a Google series, "series" for all of it."""
+        occurrence of a Google series, "series" for all of it; draft: an event read from a calendar
+        file, the form opens filled with it and saves a new event."""
         if o is not None and not o.event.writable:
             self.status.setText(self.read_only_reason(o.event)); return
         writable = self.writable_calendars()
@@ -2538,7 +2669,7 @@ class Main(QtWidgets.QMainWindow):
                 "following": lambda: self.edit_event(o, master, "following"),
                 "series": lambda: self.edit_event(o, master, "series")})
             return
-        ev = source or (o.event if o else None)
+        ev = source or draft or (o.event if o else None)
         now = datetime.now(LOCAL).replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
         state = {
             "uid": ev.uid if ev else None, "href": ev.href if ev else None, "etag": ev.etag if ev else None,
@@ -2560,6 +2691,14 @@ class Main(QtWidgets.QMainWindow):
             state["end"] = o.end - timedelta(days=1) if ev.all_day else o.end
             if scope == "following":
                 state["rrule"] = ce.rule_for_the_rest(ev, o.start)
+        if draft is not None:
+            # nothing of the file is edited: a new event, in the usual calendar, with the usual
+            # reminder when the file names none; the dates its series skips go with it as long
+            # as the form leaves its start alone
+            state.update(uid=None, href=None, etag=None, gevent=None, occ=None, src=None, from_cal=None, scope=None,
+                         cal=self.cfg.get("default_calendar"), cancel=self.show_file, draft=True,
+                         keep=ce.exdate_lines(draft), keep_for=(state["start"], state["all_day"]))
+            if state["reminder"] is None: state["reminder"] = self.cfg.get("default_reminder", 10)
         if state["cal"] not in [u for _, u in writable]:
             state["cal"] = writable[0][1]
         self._edit_state = state
@@ -2575,7 +2714,7 @@ class Main(QtWidgets.QMainWindow):
         self._clear(lay)
         save = link(_("save"), self.save_event, "primary", "Ctrl+S")
         host, col = column(640)
-        col.addWidget(page_header([link(_("← cancel"), self._back or self.return_to_view)], [save]))
+        col.addWidget(page_header([link(_("← cancel"), st.get("cancel") or self._back or self.return_to_view)], [save]))
         title = QtWidgets.QLineEdit(st["summary"]); title.setObjectName("titleedit"); title.setPlaceholderText(_("title"))
         title.textChanged.connect(lambda v: st.__setitem__("summary", v)); title.returnPressed.connect(self.save_event)
         col.addWidget(title); self.edit_title = title
@@ -2773,7 +2912,11 @@ class Main(QtWidgets.QMainWindow):
                 keep = kept_lines(src, exdates=same)
                 if same: overrides = [ov.lines for ov in src.overrides]
                 elif st["all_day"] == src.all_day: keep += ce.shifted_exdates(src, moved)
+        if st.get("keep") and st["rrule"] and st.get("keep_for") == (st["start"], st["all_day"]):
+            keep = list(st["keep"])
         kw = dict(summary=st["summary"], start=start, end=end, all_day=st["all_day"], location=st["location"], description=st["description"], rrule=st["rrule"], reminder=st["reminder"], keep_lines=keep)
+        # one event of a file that holds several: back to the list, to pick the next one
+        after = self.show_file if st.get("draft") and self._file and len(self._file["events"]) > 1 else (lambda: self.return_to_view(day))
         self.status.setText(_("saving…"))
         if st.get("from_cal") and st["cal"] != st["from_cal"]:
             self.run(lambda: self._to_other_calendar(st, kw, overrides), lambda _: (self.return_to_view(day), self.sync()), self.write_failed); return
@@ -2782,12 +2925,12 @@ class Main(QtWidgets.QMainWindow):
             self.run(lambda: google.update(st["gevent"], **kw), lambda _: (self.return_to_view(day), self.sync()), self.write_failed); return
         if not st["href"] and st["cal"].startswith(gc.PREFIX):
             google = self.google_client()
-            self.run(lambda: google.create(st["cal"], **kw), lambda _: (self.return_to_view(day), self.sync()), self.write_failed); return
+            self.run(lambda: google.create(st["cal"], **kw), lambda _: (after(), self.sync()), self.write_failed); return
         if st["href"]:
             fn = lambda: self.client.put(st["href"], ce.build_ics(st["uid"], overrides=overrides, **kw), etag=st["etag"])
         else:
             fn = lambda: self.client.create(st["cal"], **kw)
-        self.run(fn, lambda _: (self.return_to_view(day), self.sync()))
+        self.run(fn, lambda _: ((after() if not st["href"] else self.return_to_view(day)), self.sync()))
 
 
 def _icon():
@@ -2823,6 +2966,68 @@ def load_bundled_fonts():
     return n
 
 
+FILE_ROWS = 200      # the events of a file listed on its page
+ICS_NAMES = (".ics", ".ical", ".ifb", ".icalendar", ".vcs")
+SERVER = "readers-calendar-" + re.sub(r"\W", "_", os.environ.get("USER") or os.environ.get("USERNAME") or "user")
+
+
+def file_argument(argv):
+    """The calendar file the app was started with (a double click in the files, an attachment
+    opened from a mail), or None. A file:// address is taken as its path."""
+    for a in argv[1:]:
+        if a.startswith("-"):
+            continue
+        path = QtCore.QUrl(a).toLocalFile() if a.lower().startswith("file:") else a
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+    return None
+
+
+def hand_over(path):
+    """A file opened while the app is running goes to the window that is open, instead of a
+    second window: True when a running app took it."""
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(SERVER)
+    if not sock.waitForConnected(300):
+        return False
+    sock.write(path.encode("utf-8")); sock.flush(); sock.waitForBytesWritten(1000)
+    sock.disconnectFromServer()
+    return True
+
+
+def listen(window):
+    """Takes the files other launches hand over (see hand_over)."""
+    server = QtNetwork.QLocalServer(window)
+    def incoming():
+        sock = server.nextPendingConnection()
+        if sock is None: return
+        def read():
+            path = bytes(sock.readAll()).decode("utf-8", "replace").strip()
+            if path and os.path.isfile(path): window.open_file(path)
+        sock.readyRead.connect(read)
+        if sock.bytesAvailable(): read()
+    server.newConnection.connect(incoming)
+    if not server.listen(SERVER):
+        # the name is taken: by another window that is open (it keeps it), or left behind by an
+        # app that did not close properly (it is taken over)
+        probe = QtNetwork.QLocalSocket(); probe.connectToServer(SERVER)
+        if probe.waitForConnected(300): probe.disconnectFromServer()
+        else: QtNetwork.QLocalServer.removeServer(SERVER); server.listen(SERVER)
+    return server
+
+
+class App(QtWidgets.QApplication):
+    """macOS hands a double-clicked file over as an event, not on the command line."""
+    window = None; pending = None
+
+    def event(self, e):
+        if e.type() == QtCore.QEvent.FileOpen and e.file():
+            if self.window is not None: self.window.open_file(e.file())
+            else: self.pending = e.file()
+            return True
+        return super().event(e)
+
+
 def main():
     credentials_cli(sys.argv)
     # Sizes in the layout are pixels and text sizes are points: without this, a scaled screen
@@ -2831,12 +3036,17 @@ def main():
         QtGui.QGuiApplication.setHighDpiScaleFactorRoundingPolicy(QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_UseHighDpiPixmaps, True)
-    app = QtWidgets.QApplication(sys.argv)
+    app = App(sys.argv)
+    path = file_argument(sys.argv)
+    if path and hand_over(path):
+        return
     load_bundled_fonts()
     app.setApplicationName("reader's calendar")
     app.setDesktopFileName(APP)
     app.setWindowIcon(_icon())
-    w = Main(); w.show()
+    w = Main(open_file=path or app.pending); w.show()
+    app.window = w
+    w._server = listen(w)
     sys.exit(app.exec_())
 
 

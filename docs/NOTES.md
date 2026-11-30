@@ -68,6 +68,19 @@ your rights on each, expands repeating events on Google's side and guards every 
 
 Other `.ics` feeds work the same way as Google's secret address.
 
+## Calendar files
+
+A `.ics` given to the app — `Exec=readers-calendar %f` with `MimeType=text/calendar` on Linux,
+a `QFileOpenEvent` and `CFBundleDocumentTypes` on macOS, "Open with" on Windows, a drop on the
+window — is read by `ce.file_events` (the feeds' reader, `parse_feed`) and shown by
+`Main.open_file`: one event as the event's page, several as a list. Adding goes through the
+usual form opened filled (`edit_event(None, draft=ev)`) or writes them all to one calendar
+(`add_all_from_file`); nothing of the file is kept but what the form holds, plus the dates a
+series skips (`ce.exdate_lines`; not sent to Google). A file opened while the app runs goes to
+the window that is open (`hand_over` / `listen`, a local socket). Hours in a zone the file
+describes itself — Outlook's "W. Europe Standard Time" — are read from its VTIMEZONE
+(`ce.learn_zones`), which also serves CalDAV events written by Outlook.
+
 ## A new computer
 
 The account dialog, or the settings page › *export credentials…* writes the accounts (CalDAV server and login, the feeds, and the Google connection with its OAuth client) into a JSON file. Reader's

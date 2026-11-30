@@ -1,7 +1,8 @@
 """The macOS build's Info.plist completed after PyInstaller, before the signature: the version
 (PyInstaller writes 0.0.0), and the oldest macOS the bundle runs on, read from its own binaries
 — the highest "minos" among them — so an older Mac is told by the Finder instead of seeing the
-app vanish at its first start. The app opens no documents: no document types.
+app vanish at its first start. The app opens calendar files (.ics): it is offered for them
+("Open with"), without taking them from the Mac's own Calendar.
 usage: python packaging/macos-info.py "dist/Readers Calendar.app" 1.17.1"""
 import os
 import plistlib
@@ -42,6 +43,8 @@ low = minos(app)
 if not low:
     sys.exit("no macOS version found in the bundle's binaries")
 info["LSMinimumSystemVersion"] = "%d.%d" % low["v"]
+info["CFBundleDocumentTypes"] = [{"CFBundleTypeName": "Calendar file", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
+                                  "LSItemContentTypes": ["com.apple.ical.ics"], "CFBundleTypeExtensions": ["ics"]}]
 with open(path, "wb") as f:
     plistlib.dump(info, f)
 print("Info.plist:", version, "· macOS", info["LSMinimumSystemVersion"], "or later (asked by", low["file"] + ")")
