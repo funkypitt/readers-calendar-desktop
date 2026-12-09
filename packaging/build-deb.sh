@@ -7,6 +7,7 @@ ROOT="$HERE/deb-root"; rm -rf "$ROOT"
 install -Dm755 "$SRC/readers_calendar.py" "$ROOT/usr/lib/readers-calendar/readers_calendar.py"
 install -Dm644 "$SRC/caldav_events.py" "$ROOT/usr/lib/readers-calendar/caldav_events.py"
 install -Dm644 "$SRC/google_calendar.py" "$ROOT/usr/lib/readers-calendar/google_calendar.py"
+install -Dm644 "$SRC/assistant.py" "$ROOT/usr/lib/readers-calendar/assistant.py"
 for f in "$HERE"/fonts/*; do install -Dm644 "$f" "$ROOT/usr/lib/readers-calendar/fonts/$(basename "$f")"; done
 install -Dm755 /dev/stdin "$ROOT/usr/bin/readers-calendar" <<'SH'
 #!/bin/sh
@@ -23,7 +24,7 @@ Section: utils
 Priority: optional
 Architecture: all
 Depends: python3 (>= 3.8), python3-pyqt5, python3-requests, python3-dateutil
-Recommends: fonts-roboto
+Recommends: fonts-roboto, python3-pyqt5.qtmultimedia
 Maintainer: funkypitt <pierregallaz@gmail.com>
 Homepage: https://github.com/funkypitt/readers-calendar-desktop
 Description: Black-and-white, text-only CalDAV calendar

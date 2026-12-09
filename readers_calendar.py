@@ -8,7 +8,12 @@ import json
 from collections import namedtuple
 import re
 import os
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
+import threading
 import unicodedata
 import uuid
 from datetime import date, datetime, timedelta
@@ -32,10 +37,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.append("/usr/lib/readers-calendar")
 import caldav_events as ce  # noqa: E402
 import google_calendar as gc  # noqa: E402
+import assistant as ai  # noqa: E402
 
 
 APP = "readers-calendar"
-VERSION = "1.20.0"
+VERSION = "1.21.0"
 
 
 def _config_dir():
@@ -261,7 +267,7 @@ def rgba(color, alpha):
     return "rgba(%d,%d,%d,%s)" % (c.red(), c.green(), c.blue(), alpha)
 
 
-CREDENTIAL_KEYS = ('url', 'username', 'password', 'subscriptions', 'google')
+CREDENTIAL_KEYS = ('url', 'username', 'password', 'subscriptions', 'google', 'anthropic_key')
 CREDENTIAL_FALLBACK = {}   # when this app's section is absent: another app's section, these keys only
 
 
@@ -393,6 +399,111 @@ _ERR_TR = {
 }
 for _l, _d in _ERR_TR.items():
     _TR.setdefault(_l, {}).update(_d)
+
+# The assistant's words (see assistant.py and the Assistant window).
+_AI_KEYS = (
+    "assistant", "new conversation", "an instruction: “dentist Thursday at 2 pm”, “what do I have next week?”, “move the dentist to Friday”…",
+    "dictate", "send", "stop", "thinking…", "reading the calendar…", "waiting for your answer…",
+    "Type or dictate what to do with your calendar: find, read, create, move, change, delete. The assistant shows every change or deletion here and waits for your yes. What you ask, and the events read to answer it, go to Claude (Anthropic).",
+    "API key", "No Anthropic API key: enter one in the settings (Ctrl+,), under « assistant ».",
+    "The assistant is Claude. Either install Claude Code (claude.com/claude-code) and sign in with your Claude plan — open a terminal, type claude, follow what it says — or enter an Anthropic API key in the settings (Ctrl+,), under « assistant ».",
+    "stopped", "The claude command was not found.", "Claude declined this request.",
+    "Claude Code's sign-in has expired: open a terminal, type claude, sign in again (/login), then ask again.",
+    "The API key was refused: check it in the settings (Ctrl+,).", "The assistant is not available: %1",
+    "confirmed", "refused", "yes", "yes to all of it", "no", "nothing was heard",
+    "Dictation writes your voice down on this computer with Whisper, and none was found. It needs the Python module faster-whisper (pip install faster-whisper, or the one Reader's Writer installs).",
+    "download the Whisper model « %1 » (about %2 MB)", "It is fetched once, at the first dictation, and kept on this computer.",
+    "No microphone could be opened.", "listening…", "writing down…", "The dictation could not be written down: %1", "language heard: %1",
+    "created", "changed", "deleted", "Claude Code, else an API key", "Claude Code (your Claude plan)", "an API key (paid by use)",
+    "Claude Code is on this computer", "Claude Code was not found on this computer", "answers through",
+    "Anthropic API key (platform.claude.com)", "Anthropic API key", "model", "dictation, written down on this computer",
+    "instructions typed or dictated, carried out by Claude (Anthropic)", "turned on", "turned off",
+)
+_AI_TR = {
+ "fr": ("assistant", "nouvelle conversation", "une instruction : « dentiste jeudi à 14 h », « qu'ai-je la semaine prochaine ? », « déplace le dentiste à vendredi »…",
+        "dicter", "envoyer", "arrêter", "réflexion…", "lecture de l'agenda…", "en attente de votre réponse…",
+        "Tapez ou dictez ce qu'il faut faire de votre agenda : chercher, lire, créer, déplacer, modifier, supprimer. L'assistant montre ici chaque modification ou suppression et attend votre oui. Ce que vous demandez, et les événements lus pour y répondre, partent chez Claude (Anthropic).",
+        "clé d'API", "Pas de clé d'API Anthropic : saisissez-en une dans les réglages (Ctrl+,), sous « assistant ».",
+        "L'assistant est Claude. Installez Claude Code (claude.com/claude-code) et connectez-vous avec votre abonnement Claude — ouvrez un terminal, tapez claude, suivez ce qu'il dit —, ou saisissez une clé d'API Anthropic dans les réglages (Ctrl+,), sous « assistant ».",
+        "arrêté", "La commande claude est introuvable.", "Claude a décliné cette demande.",
+        "La connexion de Claude Code a expiré : ouvrez un terminal, tapez claude, reconnectez-vous (/login), puis redemandez.",
+        "La clé d'API a été refusée : vérifiez-la dans les réglages (Ctrl+,).", "L'assistant n'est pas disponible : %1",
+        "confirmé", "refusé", "oui", "oui à tout", "non", "rien n'a été entendu",
+        "La dictée met votre voix par écrit sur cet ordinateur avec Whisper, et aucun n'a été trouvé. Il faut le module Python faster-whisper (pip install faster-whisper, ou celui qu'installe Reader's Writer).",
+        "télécharger le modèle Whisper « %1 » (environ %2 Mo)", "Il est téléchargé une fois, à la première dictée, et gardé sur cet ordinateur.",
+        "Aucun micro n'a pu être ouvert.", "écoute…", "mise par écrit…", "La dictée n'a pas pu être mise par écrit : %1", "langue entendue : %1",
+        "créé", "modifié", "supprimé", "Claude Code, sinon une clé d'API", "Claude Code (votre abonnement Claude)", "une clé d'API (payée à l'usage)",
+        "Claude Code est sur cet ordinateur", "Claude Code est introuvable sur cet ordinateur", "répond par",
+        "clé d'API Anthropic (platform.claude.com)", "clé d'API Anthropic", "modèle", "dictée, mise par écrit sur cet ordinateur",
+        "instructions tapées ou dictées, exécutées par Claude (Anthropic)", "activé", "désactivé"),
+ "de": ("Assistent", "neues Gespräch", "eine Anweisung: „Zahnarzt Donnerstag um 14 Uhr“, „Was habe ich nächste Woche?“, „Verschiebe den Zahnarzt auf Freitag“…",
+        "diktieren", "senden", "stoppen", "denkt nach…", "Kalender wird gelesen…", "wartet auf Ihre Antwort…",
+        "Tippen oder diktieren Sie, was mit Ihrem Kalender geschehen soll: suchen, lesen, anlegen, verschieben, ändern, löschen. Der Assistent zeigt hier jede Änderung oder Löschung und wartet auf Ihr Ja. Was Sie fragen und die dafür gelesenen Termine gehen an Claude (Anthropic).",
+        "API-Schlüssel", "Kein Anthropic-API-Schlüssel: Geben Sie einen in den Einstellungen (Strg+,) unter „Assistent“ ein.",
+        "Der Assistent ist Claude. Installieren Sie Claude Code (claude.com/claude-code) und melden Sie sich mit Ihrem Claude-Abo an — Terminal öffnen, claude eingeben, den Hinweisen folgen —, oder geben Sie in den Einstellungen (Strg+,) unter „Assistent“ einen Anthropic-API-Schlüssel ein.",
+        "gestoppt", "Der Befehl claude wurde nicht gefunden.", "Claude hat diese Anfrage abgelehnt.",
+        "Die Anmeldung von Claude Code ist abgelaufen: Terminal öffnen, claude eingeben, neu anmelden (/login), dann erneut fragen.",
+        "Der API-Schlüssel wurde abgelehnt: Prüfen Sie ihn in den Einstellungen (Strg+,).", "Der Assistent ist nicht verfügbar: %1",
+        "bestätigt", "abgelehnt", "ja", "ja zu allem", "nein", "nichts gehört",
+        "Das Diktat schreibt Ihre Stimme auf diesem Computer mit Whisper nieder, und es wurde keines gefunden. Nötig ist das Python-Modul faster-whisper (pip install faster-whisper, oder das von Reader's Writer installierte).",
+        "das Whisper-Modell „%1“ herunterladen (etwa %2 MB)", "Es wird einmal, beim ersten Diktat, geladen und auf diesem Computer behalten.",
+        "Es konnte kein Mikrofon geöffnet werden.", "hört zu…", "wird niedergeschrieben…", "Das Diktat konnte nicht niedergeschrieben werden: %1", "gehörte Sprache: %1",
+        "angelegt", "geändert", "gelöscht", "Claude Code, sonst ein API-Schlüssel", "Claude Code (Ihr Claude-Abo)", "ein API-Schlüssel (nach Verbrauch bezahlt)",
+        "Claude Code ist auf diesem Computer", "Claude Code wurde auf diesem Computer nicht gefunden", "antwortet über",
+        "Anthropic-API-Schlüssel (platform.claude.com)", "Anthropic-API-Schlüssel", "Modell", "Diktat, auf diesem Computer niedergeschrieben",
+        "getippte oder diktierte Anweisungen, von Claude (Anthropic) ausgeführt", "eingeschaltet", "ausgeschaltet"),
+ "es": ("asistente", "nueva conversación", "una instrucción: «dentista el jueves a las 14 h», «¿qué tengo la semana que viene?», «pasa el dentista al viernes»…",
+        "dictar", "enviar", "detener", "pensando…", "leyendo el calendario…", "esperando su respuesta…",
+        "Escriba o dicte qué hacer con su calendario: buscar, leer, crear, mover, cambiar, eliminar. El asistente muestra aquí cada cambio o eliminación y espera su sí. Lo que pide, y los eventos leídos para responder, van a Claude (Anthropic).",
+        "clave de API", "No hay clave de API de Anthropic: introduzca una en los ajustes (Ctrl+,), en «asistente».",
+        "El asistente es Claude. Instale Claude Code (claude.com/claude-code) e inicie sesión con su plan de Claude — abra un terminal, escriba claude, siga lo que indica —, o introduzca una clave de API de Anthropic en los ajustes (Ctrl+,), en «asistente».",
+        "detenido", "No se encontró el comando claude.", "Claude ha rechazado esta petición.",
+        "La sesión de Claude Code ha caducado: abra un terminal, escriba claude, vuelva a iniciar sesión (/login) y pregunte de nuevo.",
+        "La clave de API fue rechazada: compruébela en los ajustes (Ctrl+,).", "El asistente no está disponible: %1",
+        "confirmado", "rechazado", "sí", "sí a todo", "no", "no se oyó nada",
+        "El dictado pone su voz por escrito en este ordenador con Whisper, y no se encontró ninguno. Hace falta el módulo de Python faster-whisper (pip install faster-whisper, o el que instala Reader's Writer).",
+        "descargar el modelo Whisper «%1» (unos %2 MB)", "Se descarga una vez, en el primer dictado, y se guarda en este ordenador.",
+        "No se pudo abrir ningún micrófono.", "escuchando…", "poniendo por escrito…", "El dictado no se pudo poner por escrito: %1", "idioma oído: %1",
+        "creado", "cambiado", "eliminado", "Claude Code, si no una clave de API", "Claude Code (su plan de Claude)", "una clave de API (de pago por uso)",
+        "Claude Code está en este ordenador", "No se encontró Claude Code en este ordenador", "responde mediante",
+        "clave de API de Anthropic (platform.claude.com)", "clave de API de Anthropic", "modelo", "dictado, puesto por escrito en este ordenador",
+        "instrucciones escritas o dictadas, ejecutadas por Claude (Anthropic)", "activado", "desactivado"),
+ "pt": ("assistente", "nova conversa", "uma instrução: «dentista quinta às 14 h», «o que tenho na próxima semana?», «passa o dentista para sexta»…",
+        "ditar", "enviar", "parar", "a pensar…", "a ler o calendário…", "à espera da sua resposta…",
+        "Escreva ou dite o que fazer com o seu calendário: procurar, ler, criar, mover, alterar, eliminar. O assistente mostra aqui cada alteração ou eliminação e espera pelo seu sim. O que pede, e os eventos lidos para responder, vão para o Claude (Anthropic).",
+        "chave de API", "Sem chave de API da Anthropic: introduza uma nas definições (Ctrl+,), em «assistente».",
+        "O assistente é o Claude. Instale o Claude Code (claude.com/claude-code) e inicie sessão com o seu plano Claude — abra um terminal, escreva claude, siga o que ele indica —, ou introduza uma chave de API da Anthropic nas definições (Ctrl+,), em «assistente».",
+        "parado", "O comando claude não foi encontrado.", "O Claude recusou este pedido.",
+        "A sessão do Claude Code expirou: abra um terminal, escreva claude, inicie sessão de novo (/login) e volte a pedir.",
+        "A chave de API foi recusada: verifique-a nas definições (Ctrl+,).", "O assistente não está disponível: %1",
+        "confirmado", "recusado", "sim", "sim a tudo", "não", "nada foi ouvido",
+        "O ditado passa a sua voz a escrito neste computador com o Whisper, e nenhum foi encontrado. É preciso o módulo Python faster-whisper (pip install faster-whisper, ou o que o Reader's Writer instala).",
+        "descarregar o modelo Whisper «%1» (cerca de %2 MB)", "É descarregado uma vez, no primeiro ditado, e fica neste computador.",
+        "Não foi possível abrir nenhum microfone.", "a ouvir…", "a passar a escrito…", "Não foi possível passar o ditado a escrito: %1", "língua ouvida: %1",
+        "criado", "alterado", "eliminado", "Claude Code, senão uma chave de API", "Claude Code (o seu plano Claude)", "uma chave de API (paga pelo uso)",
+        "O Claude Code está neste computador", "O Claude Code não foi encontrado neste computador", "responde através de",
+        "chave de API da Anthropic (platform.claude.com)", "chave de API da Anthropic", "modelo", "ditado, passado a escrito neste computador",
+        "instruções escritas ou ditadas, executadas por Claude (Anthropic)", "ativado", "desativado"),
+ "ru": ("ассистент", "новый разговор", "указание: «стоматолог в четверг в 14:00», «что у меня на следующей неделе?», «перенеси стоматолога на пятницу»…",
+        "диктовать", "отправить", "остановить", "думает…", "чтение календаря…", "ждёт вашего ответа…",
+        "Напишите или продиктуйте, что сделать с календарём: найти, прочитать, создать, перенести, изменить, удалить. Ассистент показывает здесь каждое изменение или удаление и ждёт вашего «да». Ваш запрос и события, прочитанные для ответа, отправляются Claude (Anthropic).",
+        "ключ API", "Нет ключа API Anthropic: введите его в настройках (Ctrl+,), в разделе «ассистент».",
+        "Ассистент — это Claude. Установите Claude Code (claude.com/claude-code) и войдите со своей подпиской Claude — откройте терминал, введите claude, следуйте подсказкам — либо введите ключ API Anthropic в настройках (Ctrl+,), в разделе «ассистент».",
+        "остановлено", "Команда claude не найдена.", "Claude отклонил этот запрос.",
+        "Вход в Claude Code истёк: откройте терминал, введите claude, войдите снова (/login) и повторите запрос.",
+        "Ключ API отклонён: проверьте его в настройках (Ctrl+,).", "Ассистент недоступен: %1",
+        "подтверждено", "отклонено", "да", "да для всего", "нет", "ничего не услышано",
+        "Диктовка записывает ваш голос текстом на этом компьютере с помощью Whisper, а он не найден. Нужен модуль Python faster-whisper (pip install faster-whisper или тот, что устанавливает Reader's Writer).",
+        "загрузить модель Whisper «%1» (около %2 МБ)", "Она загружается один раз, при первой диктовке, и остаётся на этом компьютере.",
+        "Не удалось открыть микрофон.", "слушаю…", "запись текстом…", "Не удалось записать диктовку текстом: %1", "услышанный язык: %1",
+        "создано", "изменено", "удалено", "Claude Code, иначе ключ API", "Claude Code (ваша подписка Claude)", "ключ API (оплата по использованию)",
+        "Claude Code есть на этом компьютере", "Claude Code не найден на этом компьютере", "отвечает через",
+        "ключ API Anthropic (platform.claude.com)", "ключ API Anthropic", "модель", "диктовка, записывается текстом на этом компьютере",
+        "набранные или продиктованные указания, которые выполняет Claude (Anthropic)", "включён", "выключен"),
+}
+for _l, _words in _AI_TR.items():
+    assert len(_words) == len(_AI_KEYS), _l
+    _TR.setdefault(_l, {}).update(zip(_AI_KEYS, _words))
 gc.tr = _      # the page the browser shows after the Google consent
 
 # Raised word for word by the data modules: looked up as they are.
@@ -1640,7 +1751,647 @@ def reminder_label(m):
     return _("%1 days before", m // 1440)
 
 
-class Main(QtWidgets.QMainWindow):
+# ------------------------------------------------------------------------------------------
+# The assistant: an instruction typed or dictated, carried out on the calendars (see assistant.py)
+# ------------------------------------------------------------------------------------------
+
+_A_WHEN = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::\d{2})?)?$")
+_A_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+A_ROWS = 200          # occurrences handed over by one find_events
+A_SPAN = 1100         # days one find_events may cover
+
+
+class ToolError(Exception):
+    """What a tool answers when it cannot do what was asked: said to the assistant, in English."""
+
+
+def a_when(text):
+    """A day or a moment as the assistant writes it → (datetime in local time, True when a day alone)."""
+    m = _A_WHEN.match(str(text or "").strip())
+    if not m:
+        raise ToolError("'%s' is not a date: write YYYY-MM-DD or YYYY-MM-DDTHH:MM" % text)
+    y, mo, d, h, mi = m.groups()
+    try:
+        return datetime(int(y), int(mo), int(d), int(h or 0), int(mi or 0), tzinfo=LOCAL), h is None
+    except ValueError as e:
+        raise ToolError("'%s' is not a date: %s" % (text, e))
+
+
+def when_text(start, end, all_day):
+    """When an event is, in the user's words; for a whole day, end is its last day."""
+    day = lambda d: fmt_date(d, "%a %-d %b %Y").lower()
+    if all_day:
+        return day(start) + (" – " + day(end) if end.date() != start.date() else "") + " · " + _("all day")
+    if end.date() == start.date():
+        return "%s · %s – %s" % (day(start), fmt_time(start), fmt_time(end))
+    return "%s %s – %s %s" % (day(start), fmt_time(start), day(end), fmt_time(end))
+
+
+class AssistantTools:
+    """What the assistant can do, as methods of the main window: each takes the tool's input and
+    a `reply(text, is_error=False)` it calls when the work is done. Reading is done at once;
+    a change or a deletion is first shown to the user in the assistant's window, and written
+    only on their yes. The writing itself is the form's (edit_state, save_state)."""
+
+    def assistant_tool(self, name, args, reply):
+        fn = getattr(self, "_a_" + name, None) if name in ai.TOOL_NAMES else None
+        if fn is None:
+            reply("no such tool: %s" % name, True); return
+        try:
+            fn(args, reply)
+        except ToolError as e:
+            reply(str(e), True)
+        except Exception as e:
+            reply("the app could not do this: %s" % err_text(e), True)
+
+    def assistant_context(self):
+        """The line every instruction starts with: the present moment and the coming days with
+        their weekday — a model left to count weekdays by itself gets some wrong."""
+        now = datetime.now(LOCAL); today = now.date()
+        days = ", ".join("%s %s%s" % (_A_DAYS[(today + timedelta(days=i)).weekday()][:3], (today + timedelta(days=i)).isoformat(), " (today)" if i == 0 else "") for i in range(15))
+        zone = getattr(LOCAL, "key", None) or now.strftime("UTC%z")
+        return "[now: %s %s; time zone: %s; the week starts on %s; coming days: %s]" % (
+            _A_DAYS[today.weekday()], now.strftime("%Y-%m-%d %H:%M"), zone, "Monday" if self.cfg.get("week_monday", True) else "Sunday", days)
+
+    # ---- what the assistant is told about calendars and events
+
+    def _a_calendars(self):
+        """[(id, name, url, writable)]: the ids hold for as long as the list of calendars does."""
+        return [("c%d" % (i + 1), n, u, w) for i, (n, u, w) in enumerate(self.calendars)]
+
+    def _a_calendar(self, cid):
+        for i, n, u, w in self._a_calendars():
+            if cid in (i, n):
+                if not w: raise ToolError("the calendar '%s' is read-only" % n)
+                return u
+        raise ToolError("no calendar with the id '%s': see list_calendars" % cid)
+
+    def _a_default_calendar(self):
+        writable = self.writable_calendars()
+        if not writable:
+            raise ToolError("none of the user's calendars can be written to")
+        default = self.cfg.get("default_calendar")
+        return default if default in [u for _n, u in writable] else writable[0][1]
+
+    def _a_occ(self, ref):
+        o = getattr(self, "_a_refs", {}).get(str(ref))
+        if o is None:
+            raise ToolError("no event with the id '%s': call find_events and use an id it returns" % ref)
+        return o
+
+    def _a_repeats(self, ev):
+        return bool(ev.google.get("recurring")) if is_google(ev) else series_master(ev) is not None
+
+    def _a_brief(self, o, full=False):
+        if not hasattr(self, "_a_refs"): self._a_refs = {}; self._a_no = 0
+        self._a_no += 1; ref = "e%d" % self._a_no; self._a_refs[ref] = o
+        ev = o.event
+        d = {"id": ref, "title": ev.summary}
+        if ev.all_day:
+            d.update(start=o.start.date().isoformat(), end=(o.end - timedelta(days=1)).date().isoformat(), all_day=True)
+        else:
+            d.update(start=o.start.strftime("%Y-%m-%dT%H:%M"), end=o.end.strftime("%Y-%m-%dT%H:%M"))
+        d["weekday"] = _A_DAYS[o.start.weekday()]
+        d["calendar"] = o.cal_name
+        if ev.location: d["location"] = ev.location
+        if self._a_repeats(ev): d["repeats"] = True
+        if not ev.writable: d["read_only"] = True
+        if full:
+            d["description"] = ev.description
+            d["reminder_minutes"] = -1 if ev.reminder is None else ev.reminder
+            rule = ev.rrule or getattr(ev, "series_rule", "")
+            if rule: d["repeat"] = rule
+            d["account"] = self.account_of(getattr(ev, "cal_url", ""))
+        elif ev.description:
+            d["description"] = ev.description if len(ev.description) <= 240 else ev.description[:240] + "… (get_event has all of it)"
+        return d
+
+    # ---- reading
+
+    def _a_list_calendars(self, args, reply):
+        hidden = set(self.cfg.get("hidden_calendars", []))
+        try: default = self._a_default_calendar()
+        except ToolError: default = None
+        reply(json.dumps({"calendars": [dict({"id": i, "name": n, "account": self.account_of(u), "writable": bool(w), "shown": u not in hidden},
+                                             **({"default": True} if u == default else {})) for i, n, u, w in self._a_calendars()]}, ensure_ascii=False))
+
+    def _a_find_events(self, args, reply):
+        first, _d = a_when(args.get("start")); last, _d = a_when(args.get("end"))
+        first = first.replace(hour=0, minute=0); last = last.replace(hour=0, minute=0)
+        if last < first:
+            raise ToolError("end is before start")
+        if (last - first).days > A_SPAN:
+            raise ToolError("more than three years: ask for a shorter range")
+        if not self.calendars:
+            raise ToolError("no calendar is connected yet")
+        words = fold(str(args.get("query") or "")).split()
+        ws, we = first, last + timedelta(days=1)
+
+        def found(occs):
+            out = []
+            for o in occs:
+                if o.end <= ws or o.start >= we:
+                    continue
+                ev = o.event
+                if words and not all(w in fold(" ".join((ev.summary, ev.location, ev.description, o.cal_name))) for w in words):
+                    continue
+                out.append(o)
+            answer = {"events": [self._a_brief(o) for o in out[:A_ROWS]]}
+            if len(out) > A_ROWS:
+                answer["more"] = "%d more not listed: ask for a shorter range or add a query" % (len(out) - A_ROWS)
+            reply(json.dumps(answer, ensure_ascii=False))
+        self.run(self.fetcher(ws, we), found, lambda msg: reply("the calendars could not be read: %s" % msg, True))
+
+    def _a_get_event(self, args, reply):
+        reply(json.dumps(self._a_brief(self._a_occ(args.get("event")), full=True), ensure_ascii=False))
+
+    def _a_show_calendar(self, args, reply):
+        d = a_when(args.get("date"))[0].date()
+        view = args.get("view") or "week"
+        {"day": self.show_day_grid, "month": self.show_month, "agenda": self.show_day}.get(view, self.show_week)(d)
+        reply("shown")
+
+    # ---- writing
+
+    def _a_fill(self, st, args, new):
+        """The tool's fields laid over a form state. Returns the calendar's name when it changes."""
+        if "title" in args: st["summary"] = str(args["title"])
+        length = st["end"] - st["start"]
+        if args.get("start"):
+            start, day_only = a_when(args["start"])
+            if "all_day" in args: st["all_day"] = bool(args["all_day"])
+            elif new: st["all_day"] = day_only
+            if day_only and not st["all_day"]:
+                # a day alone for an event at set hours: that day, the same hours
+                if new: raise ToolError("an event at set hours needs its start time: YYYY-MM-DDTHH:MM")
+                start = start.replace(hour=st["start"].hour, minute=st["start"].minute)
+            st["start"] = start.replace(hour=0, minute=0) if st["all_day"] else start
+            st["end"] = st["start"] + (length if not new else timedelta(0) if st["all_day"] else timedelta(hours=1))
+        elif "all_day" in args and bool(args["all_day"]) != st["all_day"]:
+            st["all_day"] = bool(args["all_day"])
+            if st["all_day"]:
+                st["start"] = st["start"].replace(hour=0, minute=0); st["end"] = st["end"].replace(hour=0, minute=0)
+            else:
+                raise ToolError("to give a whole-day event set hours, give start (and end) with their time")
+        if args.get("end"):
+            end, day_only = a_when(args["end"])
+            if st["all_day"]: end = end.replace(hour=0, minute=0)
+            elif day_only: end = end.replace(hour=st["end"].hour, minute=st["end"].minute)
+            st["end"] = end
+        if "location" in args: st["location"] = str(args["location"] or "")
+        if "description" in args: st["description"] = str(args["description"] or "")
+        if "reminder_minutes" in args:
+            try: m = int(args["reminder_minutes"])
+            except (TypeError, ValueError): raise ToolError("reminder_minutes is a number of minutes")
+            st["reminder"] = None if m < 0 else m
+        if "repeat" in args:
+            rule = re.sub(r"(?i)^RRULE:", "", str(args["repeat"] or "").strip())
+            if rule:
+                try:
+                    from dateutil.rrule import rrulestr
+                    rrulestr(ce.local_until(rule), dtstart=st["start"].replace(tzinfo=None))
+                except Exception as e:
+                    raise ToolError("'%s' is not a valid RRULE: %s" % (rule, e))
+            if st.get("scope") == "this" and rule:
+                raise ToolError("one occurrence cannot repeat by itself: use scope 'following' or 'series' to change the rule")
+            if st.get("scope") != "this": st["rrule"] = rule
+        if args.get("calendar"):
+            url = self._a_calendar(str(args["calendar"]))
+            if url != st["cal"]:
+                if st.get("scope") in ("this", "following"):
+                    raise ToolError("one occurrence stays in its series' calendar: use scope 'series' to move it to another calendar")
+                st["cal"] = url
+        problem = self.state_problem(st)
+        if problem:
+            raise ToolError("a title is needed" if problem == _("title") else "the end is before the start")
+
+    def _a_lines(self, st):
+        """A state as the lines shown to the user: [(label, text)]."""
+        cal = next((n for n, u, _w in self.calendars if u == st["cal"]), "")
+        rule = st.get("rrule") or ""
+        return [(_("title"), st["summary"]), (_("day"), when_text(st["start"], st["end"], st["all_day"])), (_("calendar"), cal),
+                (_("location"), st["location"]), (_("description"), st["description"]), (_("reminder"), reminder_label(st["reminder"])),
+                (_("repeat"), dict(REPEATS).get(rule, rule))]
+
+    def _a_done(self, st, verb):
+        return "%s: \"%s\", %s %s, calendar %s. Its id has changed: find it again before changing it further." % (
+            verb, st["summary"], _A_DAYS[st["start"].weekday()],
+            st["start"].date().isoformat() + (" (whole day)" if st["all_day"] else st["start"].strftime(" %H:%M") + st["end"].strftime("–%H:%M")),
+            next((n for n, u, _w in self.calendars if u == st["cal"]), "?"))
+
+    def _a_create_event(self, args, reply):
+        if not self.writable_calendars():
+            raise ToolError("none of the user's calendars can be written to")
+        st = self.edit_state(None)
+        st["cal"] = self._a_default_calendar()
+        if not args.get("start"):
+            raise ToolError("start is needed")
+        self._a_fill(st, args, new=True)
+        day = st["start"].date()
+
+        def written(_day):
+            self.sync()
+            self.assistant.did(_("created"), st["summary"], when_text(st["start"], st["end"], st["all_day"]), lambda: self.show_day_grid(day))
+            reply(self._a_done(st, "created"))
+        self.save_state(st, written, lambda msg: reply("not created: %s" % msg, True))
+
+    def _a_scope(self, o, args):
+        """The scope asked for, checked against what the event is: None for one that does not repeat."""
+        ev = o.event
+        if not ev.writable:
+            raise ToolError("this event cannot be changed: " + ("its calendar is read-only" if is_google(ev) else "it comes from a read-only calendar"))
+        scope = args.get("scope")
+        if not self._a_repeats(ev):
+            return None
+        if scope not in ("this", "following", "series"):
+            raise ToolError("this event repeats: call again with scope 'this' (this occurrence only), 'following' (this one and the next ones) "
+                            "or 'series' (all of them). If the user's words do not say which, ask them.")
+        if is_google(ev):
+            if scope == "following":
+                raise ToolError("in a Google calendar the app changes one occurrence ('this') or the whole series ('series'), not 'following'")
+            return scope
+        master = series_master(ev)
+        if scope == "following" and ev.master is None and o.start == as_datetime(master.start):
+            return "series"       # from the first occurrence on: all of them
+        return scope
+
+    def _a_update_event(self, args, reply):
+        o = self._a_occ(args.get("event")); ev = o.event
+        scope = self._a_scope(o, args)
+        if not any(k in args for k in ("title", "start", "end", "all_day", "calendar", "location", "description", "reminder_minutes", "repeat")):
+            raise ToolError("nothing to change was given")
+
+        def with_source(source):
+            try:
+                st = self.edit_state(o, source, scope)
+                before = self._a_lines(st)
+                self._a_fill(st, args, new=False)
+            except ToolError as e:
+                reply(str(e), True); return
+            changes = [(label, old, new) for (label, old), (_l, new) in zip(before, self._a_lines(st)) if old != new]
+            if not changes:
+                reply("nothing to change: the event is already like that"); return
+            heading = _(SCOPE_LABELS["edit"][("this", "following", "series").index(scope)]) if scope else _("edit")
+            lines = ["%s : %s → %s" % (label, old or "—", new or "—") for label, old, new in changes]
+
+            def answered(yes):
+                if not yes:
+                    reply("the user refused this change: nothing was written", True); return
+                day = st["start"].date()
+
+                def written(_day):
+                    self.sync()
+                    self.assistant.did(_("changed"), st["summary"], when_text(st["start"], st["end"], st["all_day"]), lambda: self.show_day_grid(day))
+                    reply(self._a_done(st, "changed"))
+                self.save_state(st, written, lambda msg: (self.sync(), reply("not changed: %s" % _(msg), True)))
+            self.assistant.confirm(heading, [ev.summary + " · " + when_text(o.start, o.end - timedelta(days=1) if ev.all_day else o.end, ev.all_day)] + lines, answered)
+
+        if scope is None:
+            with_source(None)
+        elif is_google(ev):
+            if scope == "this": with_source(ev)
+            else:
+                google = self.google_client()
+                self.run(lambda: google.master(ev), with_source, lambda msg: reply("the series could not be read: %s" % msg, True))
+        else:
+            with_source(ev if scope == "this" else series_master(ev))
+
+    def _a_delete_event(self, args, reply):
+        o = self._a_occ(args.get("event")); ev = o.event
+        scope = self._a_scope(o, args)
+        heading = _(SCOPE_LABELS["delete"][("this", "following", "series").index(scope)]) if scope else _("delete")
+        what = when_text(o.start, o.end - timedelta(days=1) if ev.all_day else o.end, ev.all_day)
+
+        def answered(yes):
+            if not yes:
+                reply("the user refused this deletion: nothing was deleted", True); return
+
+            def gone(_r=None):
+                self.sync()
+                self.assistant.did(_("deleted"), ev.summary, what, None)
+                reply("deleted: \"%s\"" % ev.summary)
+            failed = lambda msg: (self.sync(), reply("not deleted: %s" % _(msg), True))
+            if is_google(ev):
+                self._do_delete(o, series=scope == "series", done=gone, failed=failed)
+            elif scope in ("this", "following"):
+                self._series_write(o, scope, delete=True, done=gone, failed=failed)
+            else:
+                self._do_delete(o, done=gone, failed=failed)
+        self.assistant.confirm(heading, [ev.summary + " · " + what, _("calendar") + " : " + o.cal_name], answered)
+
+
+class Recorder:
+    """The microphone, recorded to a WAV file for Whisper: Qt's own audio input where it is
+    installed, otherwise the system's recorder (PipeWire's or ALSA's)."""
+
+    def __init__(self):
+        self.audio = None; self.buffer = None; self.format = None; self.proc = None; self.path = None
+
+    def start(self):
+        """True when it records."""
+        self.path = os.path.join(tempfile.gettempdir(), "readers-calendar-%s.wav" % uuid.uuid4().hex)
+        try:
+            from PyQt5 import QtMultimedia as qm
+            device = qm.QAudioDeviceInfo.defaultInputDevice()
+            if not device.isNull():
+                f = qm.QAudioFormat(); f.setSampleRate(16000); f.setChannelCount(1); f.setSampleSize(16); f.setCodec("audio/pcm")
+                f.setByteOrder(qm.QAudioFormat.LittleEndian); f.setSampleType(qm.QAudioFormat.SignedInt)
+                if not device.isFormatSupported(f):
+                    f = device.nearestFormat(f)
+                if f.sampleType() == qm.QAudioFormat.SignedInt and f.sampleSize() in (16, 32) and f.byteOrder() == qm.QAudioFormat.LittleEndian:
+                    self.buffer = QtCore.QBuffer(); self.buffer.open(QtCore.QIODevice.ReadWrite)
+                    self.audio = qm.QAudioInput(device, f); self.format = f
+                    self.audio.start(self.buffer)
+                    if self.audio.error() == qm.QAudio.NoError:
+                        return True
+                    self.audio = None
+        except Exception:
+            self.audio = None
+        for cmd in (["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16", self.path], ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", self.path]):
+            if shutil.which(cmd[0]):
+                try:
+                    self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return True
+                except OSError:
+                    self.proc = None
+        return False
+
+    def stop(self):
+        """The file recorded, or None when nothing was."""
+        if self.audio is not None:
+            self.audio.stop()
+            data = bytes(self.buffer.data()); f = self.format
+            self.audio = None; self.buffer = None
+            if len(data) < 2000:
+                return None
+            import wave
+            with wave.open(self.path, "wb") as w:
+                w.setnchannels(f.channelCount()); w.setsampwidth(f.sampleSize() // 8); w.setframerate(f.sampleRate()); w.writeframes(data)
+            return self.path
+        if self.proc is not None:
+            p, self.proc = self.proc, None
+            try:
+                p.send_signal(signal.SIGINT); p.wait(5)
+            except Exception:
+                p.kill()
+            return self.path if os.path.exists(self.path) and os.path.getsize(self.path) > 2000 else None
+        return None
+
+
+WHISPER_MB = {"small": 460, "medium": 1500, "large-v3-turbo": 1600}
+
+
+class Assistant(QtWidgets.QWidget):
+    """The assistant's window, beside the calendar: what was asked and answered above, the
+    instruction typed or dictated below. A change or a deletion waits here for a yes."""
+    told = QtCore.pyqtSignal(str, object)               # from the thread that talks to Claude
+    called = QtCore.pyqtSignal(str, object, object)     # a tool call, from the door's thread
+    heard = QtCore.pyqtSignal(object)                   # a dictation written down, or why not
+
+    def __init__(self, main):
+        super().__init__(main, QtCore.Qt.Window)
+        self.main = main
+        self.setWindowTitle(_("assistant") + " · reader's calendar")
+        self.resize(520, 700)
+        self.thread = None; self.session = None; self.resume = False; self.messages = []
+        self.pending = []; self.yes_to_all = False; self.answer = None; self.retried = False; self.last_prompt = ""
+        self.recorder = None; self.listening = False
+        self.door = ai.ToolDoor(lambda name, args, reply: self.called.emit(name, args, reply))
+        self.told.connect(self._event); self.called.connect(self._called); self.heard.connect(self._heard)
+
+        lay = QtWidgets.QVBoxLayout(self); lay.setContentsMargins(24, 16, 24, 16); lay.setSpacing(8)
+        self.via = QtWidgets.QLabel(""); self.via.setObjectName("dim"); self.via.setProperty("role", "small")
+        lay.addWidget(page_header([QtWidgets.QLabel(_("assistant")), self.via], [link(_("new conversation"), self.new_conversation)]))
+        self.scroll = QtWidgets.QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        host = QtWidgets.QWidget(); self.log = QtWidgets.QVBoxLayout(host); self.log.setContentsMargins(0, 0, 8, 0); self.log.setSpacing(10); self.log.addStretch(1)
+        self.scroll.setWidget(host); lay.addWidget(self.scroll, 1)
+        self.scroll.verticalScrollBar().rangeChanged.connect(lambda _a, b: self.scroll.verticalScrollBar().setValue(b))
+        self.input = QtWidgets.QPlainTextEdit(); self.input.setObjectName("field")
+        self.input.setPlaceholderText(_("an instruction: “dentist Thursday at 2 pm”, “what do I have next week?”, “move the dentist to Friday”…"))
+        self.input.setFixedHeight(max(84, main.font_size * 7)); self.input.installEventFilter(self); lay.addWidget(self.input)
+        bottom = QtWidgets.QHBoxLayout(); bottom.setSpacing(26)
+        self.mic = link(_("dictate"), self.dictate); bottom.addWidget(self.mic)
+        self.state = QtWidgets.QLabel(""); self.state.setObjectName("dim"); self.state.setProperty("role", "small"); bottom.addWidget(self.state, 1)
+        self.go = link(_("send"), self.send_or_stop, "primary", "Enter"); bottom.addWidget(self.go)
+        lay.addLayout(bottom)
+        self.hello()
+
+    # ---- the transcript
+
+    def _add(self, widget):
+        self.log.insertWidget(self.log.count() - 1, widget)
+        return widget
+
+    def say(self, text, kind="answer"):
+        """kind: "you" (the instruction), "answer", "note" (dim, small: the app speaking)."""
+        l = QtWidgets.QLabel(("› " if kind == "you" else "") + text); l.setWordWrap(True)
+        l.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse); l.setTextFormat(QtCore.Qt.PlainText)
+        if kind != "answer": l.setObjectName("dim")
+        if kind == "note": l.setProperty("role", "small")
+        return self._add(l)
+
+    def did(self, verb, title, when, show):
+        """A line for what was written to the calendar; a click shows its day."""
+        self._add(row("✓ %s : %s" % (verb, title), when, click=show))
+
+    def hello(self):
+        self.say(_("Type or dictate what to do with your calendar: find, read, create, move, change, delete. The assistant shows every change or deletion here and waits for your yes. What you ask, and the events read to answer it, go to Claude (Anthropic)."), "note")
+        self.show_engine()
+
+    def show_engine(self):
+        e = self.engine()
+        self.via.setText({"claude": "Claude Code", "api": _("API key")}.get(e, ""))
+
+    def engine(self):
+        """"claude" (the claude command, on the user's plan), "api" (a key), or None."""
+        want = self.main.cfg.get("assistant_engine", "auto"); key = self.main.cfg.get("anthropic_key")
+        if want == "api":
+            return "api" if key else None
+        if ai.find_claude():
+            return "claude"
+        return "api" if key and want == "auto" else None
+
+    def new_conversation(self):
+        self.stop()
+        self.session = None; self.resume = False; self.messages = []
+        self.main._a_refs = {}; self.main._a_no = 0
+        Main._clear(self.log)
+        self.hello(); self.input.setFocus()
+
+    # ---- asking
+
+    def eventFilter(self, obj, e):
+        if obj is self.input and e.type() == QtCore.QEvent.KeyPress and e.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) \
+                and not e.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier):
+            self.send(); return True
+        return super().eventFilter(obj, e)
+
+    def send_or_stop(self):
+        self.stop() if self.thread else self.send()
+
+    def send(self):
+        text = self.input.toPlainText().strip()
+        if not text or self.thread:
+            return
+        engine = self.engine()
+        self.show_engine()
+        if engine is None:
+            want = self.main.cfg.get("assistant_engine", "auto")
+            self.say(_("No Anthropic API key: enter one in the settings (Ctrl+,), under « assistant ».") if want == "api" else
+                     _("The assistant is Claude. Either install Claude Code (claude.com/claude-code) and sign in with your Claude plan — open a terminal, type claude, follow what it says — or enter an Anthropic API key in the settings (Ctrl+,), under « assistant »."), "note")
+            return
+        self.input.clear()
+        self.say(text, "you")
+        self.retried = False
+        self._ask(self.main.assistant_context() + "\n" + text, engine)
+
+    def _ask(self, prompt, engine):
+        self.last_prompt = prompt; self.yes_to_all = False; self.answer = None
+        on = lambda kind, value: self.told.emit(kind, value)
+        model = self.main.cfg.get("assistant_model", "opus")
+        if engine == "claude":
+            self.session = self.session or str(uuid.uuid4())
+            self.thread = ai.ClaudeCode(prompt, self.door, on, model, self.session, self.resume, os.path.join(CONFIG_DIR, "assistant"))
+        else:
+            self.thread = ai.ClaudeApi(prompt, self.door, on, self.main.cfg.get("anthropic_key", ""), model, self.messages)
+        self.go.setText(_("stop")); self.state.setText(_("thinking…"))
+        self.thread.start()
+
+    def stop(self):
+        if self.thread:
+            self.thread.cancel()
+        self.refuse_pending()
+
+    def _called(self, name, args, reply):
+        self.state.setText({"find_events": _("reading the calendar…"), "list_calendars": _("reading the calendar…"), "get_event": _("reading the calendar…"),
+                            "create_event": _("saving…"), "update_event": _("waiting for your answer…"), "delete_event": _("waiting for your answer…")}.get(name, ""))
+        def answered(text, is_error=False):
+            if self.thread: self.state.setText(_("thinking…"))
+            reply(text, is_error)
+        self.main.assistant_tool(name, args, answered)
+
+    def _event(self, kind, value):
+        if kind == "text":
+            if self.answer is None:
+                self.answer = self.say("")
+            self.answer.setText(self.answer.text() + value)
+            return
+        engine = "claude" if isinstance(self.thread, ai.ClaudeCode) else "api"
+        self.thread = None; self.go.setText(_("send")); self.state.setText("")
+        self.refuse_pending()
+        if kind == "done":
+            if self.answer is None and value: self.say(value)
+            elif self.answer is not None: self.answer.setText(self.answer.text().strip())
+            self.resume = True
+            return
+        message, why = value
+        if engine == "claude" and why == "lost" and not self.retried:
+            # the conversation's session is gone (another computer, a cleaned folder): asked again, as a new one
+            self.retried = True; self.session = None; self.resume = False
+            self._ask(self.last_prompt, engine); return
+        if engine == "claude" and not self.resume:
+            self.session = None           # a first request that failed may have left its session behind
+        self.say({"stopped": _("stopped"),
+                  "no-claude": _("The claude command was not found."),
+                  "no-key": _("No Anthropic API key: enter one in the settings (Ctrl+,), under « assistant »."),
+                  "refusal": _("Claude declined this request.")}.get(message) or (
+                 _("Claude Code's sign-in has expired: open a terminal, type claude, sign in again (/login), then ask again.") if why == "login" and engine == "claude" else
+                 _("The API key was refused: check it in the settings (Ctrl+,).") + " " + message if why == "login" else
+                 _("The assistant is not available: %1", message)), "note")
+
+    # ---- a change waits for a yes
+
+    def confirm(self, heading, lines, answered):
+        """Shows what is about to be written and calls answered(True or False)."""
+        if self.yes_to_all:
+            self.say("%s — %s" % (heading, lines[0]), "note"); answered(True); return
+        box = card(QtWidgets.QWidget()); v = QtWidgets.QVBoxLayout(box); v.setContentsMargins(*row_margins()); v.setSpacing(4); box.setProperty("row", "pad")
+        h = QtWidgets.QLabel(heading + " ?"); h.setWordWrap(True); v.addWidget(h)
+        for text in lines:
+            l = QtWidgets.QLabel(text); l.setWordWrap(True); l.setObjectName("dim"); l.setTextFormat(QtCore.Qt.PlainText); v.addWidget(l)
+        buttons = QtWidgets.QWidget(); b = QtWidgets.QHBoxLayout(buttons); b.setContentsMargins(0, 8, 0, 0); b.setSpacing(10)
+        entry = {"box": box, "buttons": buttons, "answered": answered, "v": v}
+
+        def choose(yes, all_of_them=False):
+            if entry not in self.pending:
+                return
+            self.pending.remove(entry)
+            if all_of_them: self.yes_to_all = True
+            buttons.hide()
+            said = QtWidgets.QLabel(_("confirmed") if yes else _("refused")); said.setObjectName("dim"); said.setProperty("role", "small"); v.addWidget(said)
+            answered(yes)
+        entry["choose"] = choose
+        yes = QtWidgets.QPushButton(_("yes")); yes.clicked.connect(lambda: choose(True)); b.addWidget(yes)
+        every = QtWidgets.QPushButton(_("yes to all of it")); every.setObjectName("quiet"); every.clicked.connect(lambda: choose(True, True)); b.addWidget(every)
+        b.addStretch(1)
+        no = QtWidgets.QPushButton(_("no")); no.clicked.connect(lambda: choose(False)); b.addWidget(no)
+        v.addWidget(buttons)
+        self.pending.append(entry); self._add(box)
+        self.show(); self.raise_(); yes.setFocus()
+
+    def refuse_pending(self):
+        for entry in list(self.pending):
+            entry["choose"](False)
+
+    # ---- dictation
+
+    def dictate(self):
+        if self.listening:
+            self.listening = False; self.mic.setText(_("dictate"))
+            path = self.recorder.stop() if self.recorder else None
+            if not path:
+                self.state.setText(_("nothing was heard")); return
+            self._write_down(path); return
+        whisper = ai.find_whisper()
+        if not whisper:
+            self.say(_("Dictation writes your voice down on this computer with Whisper, and none was found. It needs the Python module faster-whisper (pip install faster-whisper, or the one Reader's Writer installs)."), "note"); return
+        size = self.main.cfg.get("whisper_model", "small")
+        if not ai.whisper_model_dir(size) and not self.main.cfg.get("whisper_fetch_" + size):
+            def answered(yes):
+                if yes:
+                    self.main.cfg["whisper_fetch_" + size] = True; save_config(self.main.cfg); self.dictate()
+            self.confirm(_("download the Whisper model « %1 » (about %2 MB)", size, WHISPER_MB.get(size, 500)),
+                         [_("It is fetched once, at the first dictation, and kept on this computer.")], answered)
+            return
+        self.recorder = Recorder()
+        if not self.recorder.start():
+            self.say(_("No microphone could be opened."), "note"); return
+        self.listening = True; self.mic.setText("■ " + _("stop")); self.state.setText(_("listening…"))
+
+    def _write_down(self, path):
+        self.state.setText(_("writing down…"))
+        size = self.main.cfg.get("whisper_model", "small")
+        def work():
+            try:
+                self.heard.emit(ai.transcribe(path, size))
+            except Exception as e:
+                self.heard.emit(e)
+            finally:
+                try: os.unlink(path)
+                except OSError: pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _heard(self, result):
+        if isinstance(result, Exception):
+            self.state.setText(""); self.say(_("The dictation could not be written down: %1", str(result)[-300:]), "note"); return
+        text, lang = result
+        if not text:
+            self.state.setText(_("nothing was heard")); return
+        self.state.setText(_("language heard: %1", QtCore.QLocale(lang).nativeLanguageName() or lang) if lang else "")
+        self.input.setPlainText((self.input.toPlainText().rstrip() + " " + text).strip())
+        self.input.moveCursor(QtGui.QTextCursor.End); self.input.setFocus()
+
+    def closeEvent(self, e):
+        self.stop()
+        if self.listening:
+            self.listening = False; self.mic.setText(_("dictate")); self.recorder.stop()
+        super().closeEvent(e)
+
+    def shut(self):
+        self.stop(); self.door.close()
+
+
+class Main(QtWidgets.QMainWindow, AssistantTools):
     def __init__(self, open_file=None):
         """open_file: a calendar file (.ics) the app was started with — its events show at once."""
         super().__init__()
@@ -1680,6 +2431,9 @@ class Main(QtWidgets.QMainWindow):
         self.nav_month = row(_("month"), click=lambda: self.show_month(date.today())); ll.addWidget(self.nav_month)
         self.nav_search = led_row(Magnifier(16), row(_("search"), click=self.show_search)); ll.addWidget(self.nav_search)
         self.nav_new = row(_("+ new event"), click=lambda: self.edit_event(None)); ll.addWidget(self.nav_new)
+        self.nav_assistant = row(_("assistant"), click=self.show_assistant); self.nav_assistant.setToolTip("Ctrl+I"); ll.addWidget(self.nav_assistant)
+        self.nav_assistant.setVisible(bool(self.cfg.get("assistant")))      # an option: off until the settings turn it on
+        self._assistant = None
         ll.addSpacing(8)
         # the calendars: as many as the account has, scrolling when the column is full
         cal_host = QtWidgets.QWidget(); self.cal_box = QtWidgets.QVBoxLayout(cal_host); self.cal_box.setContentsMargins(0, 0, 0, 0); self.cal_box.setSpacing(2)
@@ -1745,7 +2499,7 @@ class Main(QtWidgets.QMainWindow):
 
         for seq, fn in (("Ctrl+T", self.next_theme), ("F5", self.sync), ("Ctrl+R", self.sync), ("Ctrl+N", lambda: self.edit_event(None)),
                         ("Ctrl+=", lambda: self.zoom(1)), ("Ctrl++", lambda: self.zoom(1)), ("Ctrl+-", lambda: self.zoom(-1)),
-                        ("Ctrl+,", self.show_settings), ("Ctrl+F", self.show_search), ("Ctrl+M", lambda: self.show_month(date.today())), ("Ctrl+S", lambda: self.pages.currentIndex() == 3 and self.save_event()), ("Ctrl+Return", lambda: self.pages.currentIndex() == 3 and self.save_event()), ("Ctrl+Q", self.close), ("Escape", self.escape), ("Ctrl+W", lambda: self.show_week(date.today())), ("Ctrl+Shift+W", lambda: self.show_week(date.today(), workdays=True)), ("Ctrl+D", self.go_today), ("Ctrl+J", lambda: self.show_day_grid(date.today())),
+                        ("Ctrl+,", self.show_settings), ("Ctrl+F", self.show_search), ("Ctrl+I", self.show_assistant), ("Ctrl+M", lambda: self.show_month(date.today())), ("Ctrl+S", lambda: self.pages.currentIndex() == 3 and self.save_event()), ("Ctrl+Return", lambda: self.pages.currentIndex() == 3 and self.save_event()), ("Ctrl+Q", self.close), ("Escape", self.escape), ("Ctrl+W", lambda: self.show_week(date.today())), ("Ctrl+Shift+W", lambda: self.show_week(date.today(), workdays=True)), ("Ctrl+D", self.go_today), ("Ctrl+J", lambda: self.show_day_grid(date.today())),
                         ("Left", lambda: self.step(-1)), ("Right", lambda: self.step(1))):
             QtWidgets.QShortcut(QtGui.QKeySequence(seq), self, fn)
         self.timer = QtCore.QTimer(self); self.timer.timeout.connect(self.sync); self.timer.start(SYNC_MINUTES * 60 * 1000)
@@ -1758,6 +2512,31 @@ class Main(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, self.setup)
         if open_file:
             QtCore.QTimer.singleShot(0, lambda: self.open_file(open_file))
+
+    # ---- the assistant's window ------------------------------------------------------------
+
+    @property
+    def assistant(self):
+        if self._assistant is None:
+            self._assistant = Assistant(self)
+        return self._assistant
+
+    def show_assistant(self):
+        if not self.cfg.get("assistant"):
+            return
+        a = self.assistant
+        if not a.isVisible():
+            # beside the calendar when the screen has the room, so that the views stay in sight
+            screen = (QtWidgets.QApplication.screenAt(self.geometry().center()) or QtWidgets.QApplication.primaryScreen()).availableGeometry()
+            x = self.geometry().right() + 12
+            if x + a.width() <= screen.right():
+                a.move(x, self.geometry().top())
+        a.show_engine(); a.show(); a.raise_(); a.activateWindow(); a.input.setFocus()
+
+    def closeEvent(self, e):
+        if self._assistant is not None:
+            self._assistant.shut()
+        super().closeEvent(e)
 
     # ---- a calendar file (.ics) opened from the files, a mail or the command line ------------
 
@@ -2360,6 +3139,27 @@ class Main(QtWidgets.QMainWindow):
             self.render_settings()
         right.addWidget(row(_("export credentials…"), None, role="tile", click=lambda: cred(True)))
         right.addWidget(row(_("import credentials…"), None, role="tile", click=lambda: cred(False)))
+        heading(_("assistant"), right)
+        enabled = bool(self.cfg.get("assistant"))
+        def toggle():
+            self.cfg["assistant"] = not enabled; save_config(self.cfg); self.nav_assistant.setVisible(not enabled)
+            if enabled and self._assistant is not None: self._assistant.hide()
+            self.render_settings()
+        right.addWidget(row(_("turned on") if enabled else _("turned off"), _("instructions typed or dictated, carried out by Claude (Anthropic)"), role="tile", click=toggle))
+        if enabled:
+            engines = [("auto", _("Claude Code, else an API key")), ("claude", _("Claude Code (your Claude plan)")), ("api", _("an API key (paid by use)"))]
+            ei = next((i for i, x in enumerate(engines) if x[0] == self.cfg.get("assistant_engine", "auto")), 0)
+            found = _("Claude Code is on this computer") if ai.find_claude() else _("Claude Code was not found on this computer")
+            right.addWidget(row(engines[ei][1], _("answers through") + " · " + found, role="tile", click=lambda: self._cfg("assistant_engine", engines[(ei + 1) % len(engines)][0])))
+            key = self.cfg.get("anthropic_key", "")
+            def set_key():
+                dlg = TextPrompt(_("Anthropic API key (platform.claude.com)"), key, False, self, select_all=True)
+                if dlg.exec_() == QtWidgets.QDialog.Accepted: self._cfg("anthropic_key", dlg.value().strip())
+            right.addWidget(row("…" + key[-4:] if key else "—", _("Anthropic API key"), role="tile", click=set_key))
+            model = self.cfg.get("assistant_model", "opus") if self.cfg.get("assistant_model") in ai.MODELS else "opus"
+            right.addWidget(row("Claude " + model.capitalize(), _("model"), role="tile", click=lambda: self._cfg("assistant_model", ai.MODELS[(ai.MODELS.index(model) + 1) % len(ai.MODELS)])))
+            size = self.cfg.get("whisper_model", "small") if self.cfg.get("whisper_model") in ai.WHISPER_SIZES else "small"
+            right.addWidget(row("Whisper " + size, _("dictation, written down on this computer"), role="tile", click=lambda: self._cfg("whisper_model", ai.WHISPER_SIZES[(ai.WHISPER_SIZES.index(size) + 1) % len(ai.WHISPER_SIZES)])))
         credits = QtWidgets.QLabel(f"reader's calendar {VERSION}\n" + _("Pierre Gallaz · developed with Claude Code")); credits.setObjectName("dim"); credits.setProperty("role", "small")
         credits.setContentsMargins(0, 28, 0, 0); right.addWidget(credits)
         right.addStretch(1)
@@ -2592,7 +3392,7 @@ class Main(QtWidgets.QMainWindow):
         m.addAction(_(labels[2]), actions["series"])
         return m.exec_(QtGui.QCursor.pos()) is not None
 
-    def _series_write(self, o, scope, delta=None, delete=False, kw=None, done=None, end_delta=None):
+    def _series_write(self, o, scope, delta=None, delete=False, kw=None, done=None, end_delta=None, failed=None):
         """scope "this": the occurrence becomes (or stops being) an exception of its series.
         scope "following": the series ends just before it and, unless deleting, a new one starts
         there — created first, so that a failure leaves one event too many rather than a hole."""
@@ -2615,14 +3415,15 @@ class Main(QtWidgets.QMainWindow):
             client.put(master.href, ce.ics_until(master, rid_dt), etag=master.etag)
         self.status.setText(_("deleting…") if delete else _("saving…"))
         after = done or (lambda _r: self.sync())
-        self.run(work, after, lambda err: (self.status.setText(str(err)), self.render_current()))
+        self.run(work, after, failed or (lambda err: (self.status.setText(str(err)), self.render_current())))
 
-    def _do_delete(self, o, series=False):
+    def _do_delete(self, o, series=False, done=None, failed=None):
         self.status.setText(_("deleting…"))
+        done = done or (lambda _: (self.return_to_view(), self.sync()))
         if is_google(o.event):
             google = self.google_client()
-            self.run(lambda: google.delete(o.event, series), lambda _: (self.return_to_view(), self.sync()), self.write_failed); return
-        self.run(lambda: self.client.delete(o.event.href), lambda _: (self.return_to_view(), self.sync()))
+            self.run(lambda: google.delete(o.event, series), done, failed or self.write_failed); return
+        self.run(lambda: self.client.delete(o.event.href), done, failed)
 
     def copy_number(self, number):
         QtWidgets.QApplication.clipboard().setText(number)
@@ -2669,6 +3470,14 @@ class Main(QtWidgets.QMainWindow):
                 "following": lambda: self.edit_event(o, master, "following"),
                 "series": lambda: self.edit_event(o, master, "series")})
             return
+        self._edit_state = self.edit_state(o, source, scope, draft)
+        self.render_edit()
+        self.pages.setCurrentIndex(3)
+
+    def edit_state(self, o, source=None, scope=None, draft=None):
+        """What the form holds for an event (or a new one), and what save_state writes: the form
+        fills it by hand, the assistant by instruction."""
+        writable = self.writable_calendars()
         ev = source or draft or (o.event if o else None)
         now = datetime.now(LOCAL).replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
         state = {
@@ -2701,10 +3510,7 @@ class Main(QtWidgets.QMainWindow):
             if state["reminder"] is None: state["reminder"] = self.cfg.get("default_reminder", 10)
         if state["cal"] not in [u for _, u in writable]:
             state["cal"] = writable[0][1]
-        self._edit_state = state
-        self.render_edit()
-        self.pages.setCurrentIndex(3)
-
+        return state
 
     def render_edit(self):
         """The form, on one reading column: what the event is and when first, then the quieter
@@ -2883,21 +3689,42 @@ class Main(QtWidgets.QMainWindow):
 
     def save_event(self):
         st = self._edit_state
+        problem = self.state_problem(st)
+        if problem:
+            self.status.setText(problem)
+            if problem == _("title") and getattr(self, "edit_title", None): self.edit_title.setFocus()
+            return
+        new = not st["href"] and st.get("gevent") is None
+        # one event of a file that holds several: back to the list, to pick the next one
+        after = self.show_file if st.get("draft") and self._file and len(self._file["events"]) > 1 else None
+        self.save_state(st, lambda day: ((after() if new and after else self.return_to_view(day)), self.sync()))
+
+    def state_problem(self, st):
+        """Why this state cannot be saved, in the user's words; None when it can."""
         if not st["summary"].strip():
-            self.status.setText(_("title")); getattr(self, "edit_title", None) and self.edit_title.setFocus(); return
+            return _("title")
         st["summary"] = st["summary"].strip()
         if st["all_day"]:
+            if st["end"].date() < st["start"].date(): return _("the end is before the start")
+        elif st["end"] <= st["start"]:
+            return _("the end is before the start")
+        return None
+
+    def save_state(self, st, done, failed=None):
+        """Writes a state that state_problem found sound. done(day) once it is written — the day
+        the event starts on; failed(message) when the server refuses (without it, what the form
+        does: the reason in the status line)."""
+        if st["all_day"]:
             start, end = st["start"].date(), st["end"].date()
-            if end < start: self.status.setText(_("the end is before the start")); return
         else:
             start, end = st["start"], st["end"]
-            if end <= start: self.status.setText(_("the end is before the start")); return
         keep = []; overrides = None
         day = start.date() if isinstance(start, datetime) else start     # where the view goes back to
+        ok = lambda _r=None: done(day)
         if st.get("occ") is not None:
             kw = dict(summary=st["summary"], start=start, end=end, all_day=st["all_day"], location=st["location"], description=st["description"], reminder=st["reminder"])
             if st["scope"] == "following": kw["rrule"] = st["rrule"]
-            self._series_write(st["occ"], st["scope"], kw=kw, done=lambda _r: (self.return_to_view(day), self.sync()))
+            self._series_write(st["occ"], st["scope"], kw=kw, done=ok, failed=failed)
             return
         if st["href"] and st.get("gevent") is None:
             # the event as it was when the form opened — not looked up again in a list that a
@@ -2915,22 +3742,20 @@ class Main(QtWidgets.QMainWindow):
         if st.get("keep") and st["rrule"] and st.get("keep_for") == (st["start"], st["all_day"]):
             keep = list(st["keep"])
         kw = dict(summary=st["summary"], start=start, end=end, all_day=st["all_day"], location=st["location"], description=st["description"], rrule=st["rrule"], reminder=st["reminder"], keep_lines=keep)
-        # one event of a file that holds several: back to the list, to pick the next one
-        after = self.show_file if st.get("draft") and self._file and len(self._file["events"]) > 1 else (lambda: self.return_to_view(day))
         self.status.setText(_("saving…"))
         if st.get("from_cal") and st["cal"] != st["from_cal"]:
-            self.run(lambda: self._to_other_calendar(st, kw, overrides), lambda _: (self.return_to_view(day), self.sync()), self.write_failed); return
+            self.run(lambda: self._to_other_calendar(st, kw, overrides), ok, failed or self.write_failed); return
         if st.get("gevent") is not None:
             google = self.google_client()
-            self.run(lambda: google.update(st["gevent"], **kw), lambda _: (self.return_to_view(day), self.sync()), self.write_failed); return
+            self.run(lambda: google.update(st["gevent"], **kw), ok, failed or self.write_failed); return
         if not st["href"] and st["cal"].startswith(gc.PREFIX):
             google = self.google_client()
-            self.run(lambda: google.create(st["cal"], **kw), lambda _: (after(), self.sync()), self.write_failed); return
+            self.run(lambda: google.create(st["cal"], **kw), ok, failed or self.write_failed); return
         if st["href"]:
             fn = lambda: self.client.put(st["href"], ce.build_ics(st["uid"], overrides=overrides, **kw), etag=st["etag"])
         else:
             fn = lambda: self.client.create(st["cal"], **kw)
-        self.run(fn, lambda _: ((after() if not st["href"] else self.return_to_view(day)), self.sync()))
+        self.run(fn, ok, failed)
 
 
 def _icon():
@@ -3029,6 +3854,8 @@ class App(QtWidgets.QApplication):
 
 
 def main():
+    if "--assistant-bridge" in sys.argv:      # started by Claude Code, to reach the window that is open
+        sys.exit(ai.bridge_main())
     credentials_cli(sys.argv)
     # Sizes in the layout are pixels and text sizes are points: without this, a scaled screen
     # (125 %, 150 %, 200 %) grows the text and not the boxes around it.
