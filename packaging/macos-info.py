@@ -45,6 +45,7 @@ if not low:
 info["LSMinimumSystemVersion"] = "%d.%d" % low["v"]
 info["CFBundleDocumentTypes"] = [{"CFBundleTypeName": "Calendar file", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
                                   "LSItemContentTypes": ["com.apple.ical.ics"], "CFBundleTypeExtensions": ["ics"]}]
+info["NSMicrophoneUsageDescription"] = "Reader's Calendar uses the microphone when you dictate to the assistant."
 with open(path, "wb") as f:
     plistlib.dump(info, f)
 print("Info.plist:", version, "· macOS", info["LSMinimumSystemVersion"], "or later (asked by", low["file"] + ")")

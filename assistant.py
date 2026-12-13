@@ -178,8 +178,17 @@ def bridge_main(argv=None):
     tools' descriptions and passes every call to the window, whose port and token come in
     READERS_CALENDAR_DOOR."""
     port, _sep, token = os.environ.get("READERS_CALENDAR_DOOR", "").partition(":")
-    stdin = os.fdopen(0, "rb", buffering=0) if sys.stdin is None else sys.stdin.buffer
-    stdout = os.fdopen(1, "wb", buffering=0) if sys.stdout is None else sys.stdout.buffer
+    def _stdio(stream, fd, std_id, mode, osf_flags):
+        if stream is not None:
+            return stream.buffer
+        if sys.platform == "win32":
+            import ctypes, msvcrt
+            handle = ctypes.windll.kernel32.GetStdHandle(std_id)
+            fd = msvcrt.open_osfhandle(handle, osf_flags)
+        return os.fdopen(fd, mode, buffering=0)
+
+    stdin = _stdio(sys.stdin, 0, -10, "rb", os.O_RDONLY)
+    stdout = _stdio(sys.stdout, 1, -11, "wb", 0)
 
     def send(obj):
         stdout.write((json.dumps(obj) + "\n").encode("utf-8")); stdout.flush()
@@ -309,10 +318,11 @@ class ClaudeCode(threading.Thread):
         self.proc = None; self.cancelled = False
 
     def command(self, binary, config_path):
+        system = " ".join(SYSTEM.splitlines()) if sys.platform == "win32" and binary.lower().endswith((".cmd", ".bat")) else SYSTEM
         cmd = [binary, "-p", "--model", self.model, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                "--setting-sources", "", "--strict-mcp-config", "--mcp-config", config_path,
                "--tools", "", "--allowedTools", ",".join("mcp__%s__%s" % (SERVER_NAME, n) for n in TOOL_NAMES),
-               "--system-prompt", SYSTEM]
+               "--system-prompt", system]
         return cmd + (["--resume", self.session] if self.resume else ["--session-id", self.session])
 
     def run(self):
@@ -566,7 +576,7 @@ def transcribe(wav, size="small", whisper=None):
     if whisper.get("path"):
         env["PYTHONPATH"] = whisper["path"] + os.pathsep + env.get("PYTHONPATH", "")
     r = subprocess.run([whisper["python"], "-c", _FASTER, wav, size, whisper_model_dir(size) or ""], capture_output=True, text=True,
-                       timeout=600, env=env, **_quiet())
+                       encoding="utf-8", errors="replace", timeout=600, env=env, **_quiet())
     for line in reversed((r.stdout or "").splitlines()):
         try:
             d = json.loads(line)
