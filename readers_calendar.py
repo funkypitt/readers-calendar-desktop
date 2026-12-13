@@ -41,7 +41,7 @@ import assistant as ai  # noqa: E402
 
 
 APP = "readers-calendar"
-VERSION = "1.21.0"
+VERSION = "1.21.1"
 
 
 def _config_dir():
